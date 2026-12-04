@@ -409,15 +409,16 @@ class VaultImporter {
   static Future<bool> _importV2(File file, List<String> recoveryWords) async {
     bool phraseVerified = false;
     Directory? stagingDir;
+    RandomAccessFile? openBackup;
 
     try {
       // ── 1. Open file and read header + metadata ────────────────────
       final raf = await file.open(mode: FileMode.read);
+      openBackup = raf;
       final reader = MimicV2Reader(raf);
 
       final version = await reader.readHeader();
       if (version != kMimicVersionV2) {
-        await raf.close();
         throw Exception('Corrupt or invalid backup');
       }
 
@@ -429,7 +430,6 @@ class VaultImporter {
       final recoveryBlobStr = payload['recovery_blob'] as String?;
       final recoverySaltStr = payload['recovery_salt'] as String?;
       if (recoveryBlobStr == null || recoverySaltStr == null) {
-        await raf.close();
         return false;
       }
 
@@ -439,7 +439,6 @@ class VaultImporter {
       final recoveryKey = RecoveryPhrase.deriveKey(recoveryWords, salt);
 
       if (blob.length < 16) {
-        await raf.close();
         return false;
       }
       final iv = blob.sublist(0, 16);
@@ -456,12 +455,10 @@ class VaultImporter {
       try {
         masterKey = paddedCipher.process(encryptedMasterKey);
       } catch (e) {
-        await raf.close();
         return false; // Wrong phrase
       }
 
       if (masterKey.length != 32) {
-        await raf.close();
         return false; // Invalid master key length: wrong phrase
       }
 
@@ -469,8 +466,8 @@ class VaultImporter {
 
       // ── 3. Stream blobs to staging directory ───────────────────────
       final appDir = await getApplicationDocumentsDirectory();
-      stagingDir = Directory(p.join(appDir.path, '.mimic_staging_${DateTime.now().millisecondsSinceEpoch}'));
-      await stagingDir.create(recursive: true);
+      await appDir.create(recursive: true);
+      stagingDir = await appDir.createTemp('.mimic_staging_');
 
       final expectedBlobIds = (payload['blob_ids'] as List<dynamic>?)
           ?.map((e) => e as String)
@@ -478,7 +475,6 @@ class VaultImporter {
 
       for (final id in expectedBlobIds) {
         if (!isValidBlobId(id)) {
-          await raf.close();
           try { await stagingDir?.delete(recursive: true); } catch (_) {}
           stagingDir = null;
           throw FormatException('Invalid or unsafe blob ID in backup metadata: $id');
@@ -490,7 +486,6 @@ class VaultImporter {
       for (int i = 0; i < expectedBlobIds.length; i++) {
         final entry = await reader.readBlobEntry();
         if (!isValidBlobId(entry.id)) {
-          await raf.close();
           try { await stagingDir?.delete(recursive: true); } catch (_) {}
           stagingDir = null;
           throw FormatException('Invalid or unsafe blob ID in backup entry: ${entry.id}');
@@ -501,21 +496,28 @@ class VaultImporter {
         if (staging == null) throw StateError('Staging directory missing');
         final destPath = p.normalize(p.join(staging.path, entry.id));
         if (!p.isWithin(staging.path, destPath)) {
-          await raf.close();
           try { await staging.delete(recursive: true); } catch (_) {}
           stagingDir = null;
           throw FormatException('Path traversal attempt detected in staging: ${entry.id}');
         }
         final destFile = File(destPath);
         final destSink = destFile.openWrite();
-        await reader.copyBlobData(entry.length, destSink);
-        await destSink.flush();
+        destSink.done.ignore();
+        try {
+          await reader.copyBlobData(entry.length, destSink);
+        } catch (_) {
+          try {
+            await destSink.close();
+          } catch (_) {}
+          rethrow;
+        }
         await destSink.close();
       }
 
       // ── 4. Verify SHA-256 trailer ──────────────────────────────────
       final isValid = await reader.verifyTrailer();
       await raf.close();
+      openBackup = null;
 
       if (!isValid) {
         // Delete staging and throw
@@ -700,6 +702,10 @@ class VaultImporter {
         rethrow;
       }
       throw Exception('Restore failed: $e');
+    } finally {
+      try {
+        await openBackup?.close();
+      } catch (_) {}
     }
   }
 

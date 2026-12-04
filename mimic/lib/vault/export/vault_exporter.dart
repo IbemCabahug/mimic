@@ -29,6 +29,8 @@ import 'mimic_v2_format.dart';
 /// [32 bytes]    SHA-256 trailer (incremental hash of everything above)
 /// ```
 class VaultExporter {
+  static Future<void> _exportQueue = Future<void>.value();
+
   // ─── Secure-storage keys that hold vault data ─────────────────────
   static const List<String> _secureKeys = [
     // Photo metadata (JSON array of PhotoMeta maps)
@@ -61,7 +63,13 @@ class VaultExporter {
   /// directory.
   ///
   /// Returns the written [File].
-  static Future<File> buildExportFile(dynamic ref, {String? overwritePath}) async {
+  static Future<File> buildExportFile(dynamic ref, {String? overwritePath}) {
+    final export = _exportQueue.then((_) => _buildExportFile(overwritePath));
+    _exportQueue = export.then<void>((_) {}, onError: (Object _) {});
+    return export;
+  }
+
+  static Future<File> _buildExportFile(String? overwritePath) async {
     const storage = FlutterSecureStorage(
       aOptions: AndroidOptions(encryptedSharedPreferences: true),
     );
@@ -160,18 +168,31 @@ class VaultExporter {
     }
 
     final vaultFilesDir = p.normalize(p.join(appDir.path, 'vault_files'));
-    int estimatedBytes = 0;
+    final blobs = <({String id, File file, int length})>[];
+    // The container has a 17-byte header and a 32-byte digest trailer.
+    int requiredBytes = 17 + metadataBytes.length + 32;
     for (final id in allMediaIds) {
-      if (!isValidBlobId(id)) continue;
-      final blobPath = p.normalize(p.join(vaultFilesDir, id));
-      if (!p.isWithin(vaultFilesDir, blobPath)) continue;
-      final blobFile = File(blobPath);
-      if (await blobFile.exists()) {
-        estimatedBytes += await blobFile.length();
+      if (!isValidBlobId(id)) {
+        throw const FormatException('Invalid media ID in vault metadata.');
       }
+      final blobPath = p.normalize(p.join(vaultFilesDir, id));
+      if (!p.isWithin(vaultFilesDir, blobPath)) {
+        throw const FormatException('Invalid media path in vault metadata.');
+      }
+      final blobFile = File(blobPath);
+      final length = await blobFile.length();
+      blobs.add((id: id, file: blobFile, length: length));
+      // Each entry has a 14-byte prefix followed by its ASCII ID and payload.
+      requiredBytes += 14 + id.length + length;
     }
-    final requiredBytes = (estimatedBytes * 1.05).round();
     final targetDir = outputFile.parent.path;
+    final tempFile = File('${outputFile.path}.part');
+    // Reclaim space left by an interrupted attempt before checking capacity.
+    try {
+      await tempFile.delete();
+    } on PathNotFoundException {
+      // This is the first attempt at this output path.
+    }
     final freeBytes = await StorageSpace.availableBytes(targetDir);
     if (freeBytes < requiredBytes) {
       final needMB = requiredBytes ~/ (1024 * 1024);
@@ -179,23 +200,17 @@ class VaultExporter {
       throw Exception('Not enough free space to create this backup. About $needMB MB is required but only $freeMB MB is available. Free up space by deleting other files or apps — do NOT uninstall Mimic, as that will permanently erase your vault.');
     }
 
-    final tempFile = File('${outputFile.path}.part');
+    await tempFile.create(exclusive: true);
+    final sink = tempFile.openWrite();
+    sink.done.ignore();
 
     try {
-      final sink = tempFile.openWrite();
       final writer = MimicV2Writer(sink);
 
       writer.writeHeader(nowMs, metadataBytes);
 
-      for (final id in allMediaIds) {
-        if (!isValidBlobId(id)) continue;
-        final blobPath = p.normalize(p.join(vaultFilesDir, id));
-        if (!p.isWithin(vaultFilesDir, blobPath)) continue;
-        final blobFile = File(blobPath);
-        if (await blobFile.exists()) {
-          final blobLength = await blobFile.length();
-          await writer.writeBlob(id, blobLength, blobFile.openRead());
-        }
+      for (final blob in blobs) {
+        await writer.writeBlob(blob.id, blob.length, blob.file.openRead());
       }
 
       await writer.finish();
@@ -203,10 +218,12 @@ class VaultExporter {
 
       // Rename temp → final
       await tempFile.rename(outputFile.path);
-    } catch (e) {
-      // Clean up partial temp file on any error
+    } catch (_) {
       try {
-        if (await tempFile.exists()) await tempFile.delete();
+        await sink.close();
+      } catch (_) {}
+      try {
+        await tempFile.delete();
       } catch (_) {}
       rethrow;
     }

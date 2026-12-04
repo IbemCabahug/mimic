@@ -125,6 +125,72 @@ void main() {
     } catch (_) {}
   });
 
+  test(
+    'failed update keeps the last backup and removes the partial file',
+    () async {
+      secureStorageData['vault_documents_meta'] = '[{"id":"document"}]';
+      final media = File(p.join(appDocsPath, 'vault_files', 'document'));
+      await media.parent.create(recursive: true);
+      await media.writeAsBytes([1, 2, 3]);
+      final backup = await VaultExporter.buildExportFile(null);
+      final previousBytes = await backup.readAsBytes();
+      final partial = File('${backup.path}.part');
+      await partial.writeAsBytes([0]);
+      final preferences = await SharedPreferences.getInstance();
+      final previousStatus = {
+        for (final key in preferences.getKeys()) key: preferences.get(key),
+      };
+
+      const storageChannel = MethodChannel('mimic/storage');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(storageChannel, null),
+      );
+      var reclaimedPartial = false;
+      messenger.setMockMethodCallHandler(storageChannel, (_) async {
+        reclaimedPartial = !await partial.exists();
+        // Simulate media disappearing after the exporter has measured it.
+        await media.delete();
+        return 1024 * 1024;
+      });
+
+      await expectLater(
+        VaultExporter.buildExportFile(null, overwritePath: backup.path),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(reclaimedPartial, isTrue);
+      expect(await backup.readAsBytes(), previousBytes);
+      expect(
+        await backup.parent
+            .list()
+            .where((entry) => entry is File)
+            .map((entry) => p.basename(entry.path))
+            .toList(),
+        [p.basename(backup.path)],
+      );
+      expect({
+        for (final key in preferences.getKeys()) key: preferences.get(key),
+      }, previousStatus);
+
+      messenger.setMockMethodCallHandler(storageChannel, null);
+      await media.writeAsBytes([4, 5, 6]);
+      final updated = await VaultExporter.buildExportFile(
+        null,
+        overwritePath: backup.path,
+      );
+      expect(updated.path, backup.path);
+      final updatedBytes = await updated.readAsBytes();
+      expect(
+        updatedBytes.sublist(
+          updatedBytes.length - 35,
+          updatedBytes.length - 32,
+        ),
+        [4, 5, 6],
+      );
+    },
+  );
+
   // Helper: build a minimal v1 .mimic file in-test
   Uint8List _buildV1File(Map<String, dynamic> payload) {
     final jsonBytes = utf8.encode(jsonEncode(payload));

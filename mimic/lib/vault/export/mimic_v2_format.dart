@@ -80,15 +80,24 @@ class MimicV2Writer {
     lenData.setUint64(0, payloadLength, Endian.big);
     _writeBytes(lenData.buffer.asUint8List());
 
-    int totalWritten = 0;
+    // Pass the stream through to the sink so a slow write pauses the input.
+    await _sink.addStream(_hashBlobData(data, payloadLength));
+  }
+
+  Stream<List<int>> _hashBlobData(
+    Stream<List<int>> data,
+    int payloadLength,
+  ) async* {
+    int remaining = payloadLength;
     await for (final chunk in data) {
-      if (totalWritten + chunk.length > payloadLength) {
+      if (chunk.length > remaining) {
         throw Exception('Stream provided more bytes than payloadLength');
       }
-      _writeBytes(chunk);
-      totalWritten += chunk.length;
+      remaining -= chunk.length;
+      _hashSink.add(chunk);
+      yield chunk;
     }
-    if (totalWritten != payloadLength) {
+    if (remaining != 0) {
       throw Exception('Stream provided fewer bytes than payloadLength');
     }
   }
@@ -98,8 +107,7 @@ class MimicV2Writer {
     _finished = true;
     _hashSink.close();
     final digest = _digestSink.events.single;
-    _sink.add(digest.bytes); // Write trailer
-    await _sink.flush();
+    await _sink.addStream(Stream.value(digest.bytes));
   }
 }
 
@@ -176,23 +184,21 @@ class MimicV2Reader {
   }
 
   Future<void> copyBlobData(int length, IOSink dest) async {
-    int remaining = length;
-    final bufferSize = 64 * 1024;
-    while (remaining > 0) {
-      final toRead = remaining < bufferSize ? remaining : bufferSize;
-      final chunk = await _readBytes(toRead);
-      dest.add(chunk);
-      remaining -= chunk.length;
-    }
+    await dest.addStream(_readBlobChunks(length));
   }
 
   Future<void> skipBlobData(int length) async {
+    await _readBlobChunks(length).drain<void>();
+  }
+
+  Stream<List<int>> _readBlobChunks(int length) async* {
     int remaining = length;
-    final bufferSize = 64 * 1024;
+    const bufferSize = 64 * 1024;
     while (remaining > 0) {
       final toRead = remaining < bufferSize ? remaining : bufferSize;
-      await _readBytes(toRead);
+      final chunk = await _readBytes(toRead);
       remaining -= toRead;
+      yield chunk;
     }
   }
 

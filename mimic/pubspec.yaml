@@ -2,7 +2,7 @@ name: mimic
 description: "A new Flutter project."
 publish_to: 'none'
 
-version: 1.4.5+3014
+version: 1.4.6+3015
 
 environment:
   sdk: ^3.12.0
